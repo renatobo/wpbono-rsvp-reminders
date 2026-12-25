@@ -48,6 +48,7 @@ STAGING_DIR="$(mktemp -d)"
 PACKAGE_DIR="$STAGING_DIR/$PLUGIN_SLUG"
 PACKAGE_PATHS=(
   "README.md"
+  "readme.txt"
   "wpbono-rsvp-reminders.php"
   "uninstall.php"
   "includes/settings.php"

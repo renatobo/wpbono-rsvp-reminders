@@ -11,30 +11,39 @@ const WPBONO_RSVP_REMINDERS_META_SENT = '_wpbono_reminder_sent';
 const WPBONO_RSVP_REMINDERS_META_SIG = '_wpbono_reminder_last_start';
 const WPBONO_RSVP_REMINDERS_LOCK = 'wpbono_rsvp_reminders_running';
 
-// Both queries are bounded, and both would truncate silently. Hitting either
-// cap is logged rather than left to be discovered as "some people never got a
-// reminder".
+const WPBONO_RSVP_REMINDERS_ATTEMPTS = '_wpbono_reminder_attempts';
+const WPBONO_RSVP_REMINDERS_MAX_ATTEMPTS = 3;
+
+// Batch sizes, not limits on the number of eligible records.
 const WPBONO_RSVP_REMINDERS_EVENT_LIMIT = 200;
 const WPBONO_RSVP_REMINDERS_RSVP_LIMIT = 500;
 
 /**
- * One tick.
- *
- * Deliberately "what is due right now that hasn't gone yet" rather than "what
- * falls in this hour". WP-Cron fires on traffic, so a tick can be late by hours
- * or skipped entirely on a quiet night; a window-based check would silently
- * drop those reminders, while a due-check catches up on the next run.
- *
- * The sent marker is written before the send is attempted for a given lead, so
- * a mailer failure costs one reminder rather than looping the same person on
- * every tick for days.
- *
- * A *sequentially* late or repeated tick is harmless for those reasons. Two
- * ticks running at once are not: both would read the same empty marker and both
- * would send. WP-Cron spawns on traffic and does overlap, so the sweep takes a
- * lock. The lock expires on its own, so a fatal mid-sweep costs one hour rather
- * than wedging reminders permanently.
+ * Claim a 15-minute lease using the unique option name. All lock operations
+ * go directly to the database so an object cache cannot arbitrate ownership.
  */
+function wpbono_rsvp_reminders_acquire_lock(): ?string {
+    global $wpdb;
+    $now = time();
+    $key = WPBONO_RSVP_REMINDERS_LOCK;
+    $owner = sprintf('%020d:%s', $now + 15 * MINUTE_IN_SECONDS, wp_generate_uuid4());
+    $wpdb->query($wpdb->prepare(
+        "DELETE FROM {$wpdb->options} WHERE option_name = %s AND option_value < %s",
+        $key, sprintf('%020d:', $now)
+    ));
+    $claimed = $wpdb->query($wpdb->prepare(
+        "INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')",
+        $key, $owner
+    ));
+    return 1 === $claimed ? $owner : null;
+}
+
+function wpbono_rsvp_reminders_release_lock(string $owner): void {
+    global $wpdb;
+    $wpdb->delete($wpdb->options, array('option_name' => WPBONO_RSVP_REMINDERS_LOCK, 'option_value' => $owner));
+}
+
+/** A delayed tick catches up on reminders that are still due. */
 function wpbono_rsvp_reminders_run() {
     if (!wpbono_rsvp_reminders_has_eventon()) {
         return;
@@ -42,42 +51,36 @@ function wpbono_rsvp_reminders_run() {
     if (wpbono_rsvp_reminders_setting('enabled') !== 'yes') {
         return;
     }
-    if (get_transient(WPBONO_RSVP_REMINDERS_LOCK)) {
+    $owner = wpbono_rsvp_reminders_acquire_lock();
+    if (null === $owner) {
         return;
     }
-    set_transient(WPBONO_RSVP_REMINDERS_LOCK, time(), 15 * MINUTE_IN_SECONDS);
 
     try {
         $now = time();
         $leads = wpbono_rsvp_reminders_lead_set();
         $lookahead = $now + (max($leads) * DAY_IN_SECONDS);
-
-        // Sending is inline and one SMTP handshake each, so a popular event can
-        // outlast max_execution_time. That would be silent data loss rather
-        // than a retry: the marker is written before the send, so everyone past
-        // the cutoff would be recorded as reminded and never mailed. Capping
-        // the tick keeps it well inside the limit, and the rest is simply still
-        // due an hour later, which the due-check model already handles.
+        $deadline = (int) substr($owner, 0, 20) - MINUTE_IN_SECONDS;
+        // Limit inline mail work. Unprocessed records remain due next tick.
         $budget = (int) apply_filters('wpbono_rsvp_reminders_max_per_tick', 25);
 
         $events = wpbono_rsvp_reminders_candidate_events($now, $lookahead);
-        if (count($events) >= WPBONO_RSVP_REMINDERS_EVENT_LIMIT) {
-            wpbono_rsvp_reminders_log('', '', 0, 'candidate events hit the ' . WPBONO_RSVP_REMINDERS_EVENT_LIMIT . ' row cap');
-        }
-
         foreach ($events as $event_id) {
-            if ($budget <= 0) {
+            if ($budget <= 0 || time() >= $deadline) {
                 break;
             }
-            wpbono_rsvp_reminders_process_event($event_id, $now, $lookahead, $budget);
+            wpbono_rsvp_reminders_process_event($event_id, $now, $lookahead, $budget, $deadline);
         }
 
         if ($budget <= 0) {
             wpbono_rsvp_reminders_log('', '', 0, 'tick budget spent, resuming next hour');
         }
     } finally {
-        wpbono_rsvp_reminders_log_flush();
-        delete_transient(WPBONO_RSVP_REMINDERS_LOCK);
+        try {
+            wpbono_rsvp_reminders_log_flush();
+        } finally {
+            wpbono_rsvp_reminders_release_lock($owner);
+        }
     }
 }
 add_action(WPBONO_RSVP_REMINDERS_CRON, 'wpbono_rsvp_reminders_run');
@@ -91,8 +94,12 @@ add_action(WPBONO_RSVP_REMINDERS_CRON, 'wpbono_rsvp_reminders_run');
  * again even though occurrence 40 is next Saturday. Those are pulled in on the
  * repeat flag instead and narrowed down per occurrence in PHP.
  */
-function wpbono_rsvp_reminders_candidate_events($now, $lookahead): array {
-    $events = get_posts(array(
+function wpbono_rsvp_reminders_candidate_events($now, $lookahead): Generator {
+    // evcal_srow is wall-clock time, up to 14 hours either side of the real
+    // moment. Select a day wide; occurrences() narrows on the real start.
+    $now -= DAY_IN_SECONDS;
+    $lookahead += DAY_IN_SECONDS;
+    return wpbono_rsvp_reminders_scan_ids(array(
         'post_type'      => 'ajde_events',
         'post_status'    => 'publish',
         'posts_per_page' => WPBONO_RSVP_REMINDERS_EVENT_LIMIT,
@@ -121,13 +128,28 @@ function wpbono_rsvp_reminders_candidate_events($now, $lookahead): array {
             ),
         ),
     ));
+}
 
-    // Every candidate then has several meta values read off it. A fields=>ids
-    // query returns before WP_Query primes any caches (class-wp-query.php:3326),
-    // so without this each of those reads is its own query.
-    wpbono_rsvp_reminders_prime_meta($events);
-
-    return $events;
+/** Prime one page at a time and stop querying when the caller runs out of budget. */
+function wpbono_rsvp_reminders_scan_ids(array $args): Generator {
+    $args['orderby'] = 'ID';
+    $args['order'] = 'ASC';
+    $args['cache_results'] = false;
+    $args['paged'] = 1;
+    $last = 0;
+    do {
+        $ids = get_posts($args);
+        wpbono_rsvp_reminders_prime_meta($ids);
+        foreach ($ids as $id) {
+            if ((int) $id <= $last) {
+                wpbono_rsvp_reminders_log('', '', 0, 'Non-advancing reminder query stopped');
+                return;
+            }
+            $last = (int) $id;
+            yield $last;
+        }
+        ++$args['paged'];
+    } while (count($ids) === $args['posts_per_page']);
 }
 
 /**
@@ -166,9 +188,8 @@ function wpbono_rsvp_reminders_lead_set(): array {
  * The occurrences of one event that start inside the window, as ri => start.
  *
  * A one-off event is occurrence 0 at evcal_srow. A repeating one is described
- * by repeat_intervals, a map of repeat index to array(start, end). Raw unix
- * values are used throughout, matching evcal_srow and what EventON stores,
- * rather than the timezone-adjusted variants.
+ * by repeat_intervals, a map of repeat index to array(start, end). Each stored
+ * value is converted to the real moment before it is compared to the clock.
  */
 function wpbono_rsvp_reminders_occurrences($event_id, $now, $lookahead): array {
     $occurrences = array();
@@ -176,7 +197,7 @@ function wpbono_rsvp_reminders_occurrences($event_id, $now, $lookahead): array {
     if (wpbono_rsvp_reminders_is_repeating($event_id)) {
         $repeats = maybe_unserialize(get_post_meta($event_id, 'repeat_intervals', true));
         foreach ((array) $repeats as $ri => $pair) {
-            $start = is_array($pair) ? (int) ($pair[0] ?? 0) : 0;
+            $start = wpbono_rsvp_reminders_real_start($event_id, is_array($pair) ? (int) ($pair[0] ?? 0) : 0);
             if ($start > $now && $start <= $lookahead) {
                 $occurrences[(int) $ri] = $start;
             }
@@ -184,11 +205,46 @@ function wpbono_rsvp_reminders_occurrences($event_id, $now, $lookahead): array {
         return $occurrences;
     }
 
-    $start = (int) get_post_meta($event_id, 'evcal_srow', true);
+    $start = wpbono_rsvp_reminders_real_start($event_id, (int) get_post_meta($event_id, 'evcal_srow', true));
     if ($start > $now && $start <= $lookahead) {
         $occurrences[0] = $start;
     }
     return $occurrences;
+}
+
+/**
+ * The timezone EventON applies to one event's stored times.
+ *
+ * Mirrors EVO_Event::get_timezone_key(): the event's own _evo_tz, then the
+ * EventON site timezone when it is applied to all events, then UTC.
+ */
+function wpbono_rsvp_reminders_event_timezone($event_id): DateTimeZone {
+    $key = (string) get_post_meta($event_id, '_evo_tz', true);
+    if ($key === '' && function_exists('EVO') && !empty(EVO()->cal) && EVO()->cal->check_yn('evo_tzo_all', 'evcal_1')) {
+        $key = (string) EVO()->cal->get_prop('evo_global_tzo', 'evcal_1');
+    }
+    try {
+        return new DateTimeZone($key !== '' ? $key : 'UTC');
+    } catch (Throwable $error) {
+        return new DateTimeZone('UTC');
+    }
+}
+
+/**
+ * The real moment an EventON start value stands for.
+ *
+ * EventON stores the event's wall-clock time written as if it were UTC and
+ * converts it with the event timezone when it needs the actual moment
+ * (EVO_Event::__get_tz_based_unix()). Comparing the stored value to time()
+ * directly is hours off for every event outside UTC.
+ */
+function wpbono_rsvp_reminders_real_start($event_id, $stored): int {
+    $stored = (int) $stored;
+    if ($stored <= 0) {
+        return 0;
+    }
+    $local = new DateTime(gmdate('Y-m-d H:i:s', $stored), wpbono_rsvp_reminders_event_timezone($event_id));
+    return $local->getTimestamp();
 }
 
 /**
@@ -203,7 +259,7 @@ function wpbono_rsvp_reminders_is_repeating($event_id): bool {
     return is_array($repeats) && count($repeats) > 1;
 }
 
-function wpbono_rsvp_reminders_process_event($event_id, $now, $lookahead, &$budget = null) {
+function wpbono_rsvp_reminders_process_event($event_id, $now, $lookahead, &$budget = null, $deadline = PHP_INT_MAX) {
     if (wpbono_rsvp_reminders_event_disabled($event_id)) {
         return;
     }
@@ -219,7 +275,7 @@ function wpbono_rsvp_reminders_process_event($event_id, $now, $lookahead, &$budg
     }
 
     foreach (wpbono_rsvp_reminders_occurrences($event_id, $now, $lookahead) as $ri => $start) {
-        if ($budget !== null && $budget <= 0) {
+        if (($budget !== null && $budget <= 0) || time() >= $deadline) {
             return;
         }
 
@@ -238,12 +294,8 @@ function wpbono_rsvp_reminders_process_event($event_id, $now, $lookahead, &$budg
         rsort($due);
 
         $rsvps = wpbono_rsvp_reminders_eligible_rsvps($event_id, $repeating ? $ri : null);
-        if (count($rsvps) >= WPBONO_RSVP_REMINDERS_RSVP_LIMIT) {
-            wpbono_rsvp_reminders_log(get_the_title($event_id), '', 0, 'attendees hit the ' . WPBONO_RSVP_REMINDERS_RSVP_LIMIT . ' row cap');
-        }
-
         foreach ($rsvps as $rsvp_id) {
-            if ($budget !== null && $budget <= 0) {
+            if (($budget !== null && $budget <= 0) || time() >= $deadline) {
                 return;
             }
 
@@ -266,18 +318,131 @@ function wpbono_rsvp_reminders_process_event($event_id, $now, $lookahead, &$budg
                     continue;
                 }
 
-                $sent[] = $lead;
-                if (wpbono_rsvp_reminders_setting('dry_run') !== 'yes') {
-                    wpbono_rsvp_reminders_mark_sent($rsvp_id, $ri, $sent);
+                if (wpbono_rsvp_reminders_setting('dry_run') === 'yes') {
+                    wpbono_rsvp_reminders_send($rsvp_id, $event_id, $lead);
+                } elseif (!wpbono_rsvp_reminders_attempt($rsvp_id, $event_id, $ri, $lead, $sent, $now)) {
+                    break;
                 }
-
-                wpbono_rsvp_reminders_send($rsvp_id, $event_id, $lead);
                 if ($budget !== null) {
                     $budget--;
                 }
                 break; // one email per attendee per occurrence per tick
             }
         }
+    }
+}
+
+/**
+ * Reserve before handing off to mail. Only an explicit false result permits
+ * retry. An interruption leaves an unresolved reservation, avoiding duplicates.
+ * Return whether this call consumed a delivery attempt.
+ */
+function wpbono_rsvp_reminders_attempt($id, $event_id, $ri, $lead, $sent, $now): bool {
+    $key = WPBONO_RSVP_REMINDERS_ATTEMPTS;
+    $state = get_post_meta($id, $key, true);
+    $state = is_array($state) ? $state : array();
+    $prior = $state[$ri][$lead] ?? array();
+    $count = (int) ($prior['count'] ?? 0);
+    if ($count >= WPBONO_RSVP_REMINDERS_MAX_ATTEMPTS || ($prior['next'] ?? 0) > $now) {
+        return false;
+    }
+
+    $state[$ri][$lead] = array('count' => ++$count, 'next' => PHP_INT_MAX);
+    if (!update_post_meta($id, $key, $state)) {
+        wpbono_rsvp_reminders_log(get_the_title($event_id), '', $lead, 'Could not reserve reminder');
+        return false;
+    }
+
+    try {
+        $result = wpbono_rsvp_reminders_send($id, $event_id, $lead);
+    } catch (Throwable $error) {
+        // Nobody can tell whether the mail left. Keep the reservation, as for
+        // any other interrupted handoff, and let the sweep reach everyone else.
+        wpbono_rsvp_reminders_log(get_the_title($event_id), '', $lead, 'Reminder interrupted: ' . get_class($error));
+        return true;
+    }
+    if (true === $result) {
+        $sent[] = $lead;
+        wpbono_rsvp_reminders_mark_sent($id, $ri, $sent);
+        // Keep the reservation if the sent marker could not be persisted.
+        if (in_array($lead, wpbono_rsvp_reminders_sent_leads($id, $ri), true)) {
+            unset($state[$ri][$lead]);
+            if (empty($state[$ri])) {
+                unset($state[$ri]);
+            }
+        }
+    } elseif (false === $result) {
+        $state[$ri][$lead]['next'] = $now + HOUR_IN_SECONDS;
+        if ($count >= WPBONO_RSVP_REMINDERS_MAX_ATTEMPTS) {
+            wpbono_rsvp_reminders_log(get_the_title($event_id), '', $lead, 'Reminder retry limit reached');
+        }
+    }
+
+    if ($state) {
+        update_post_meta($id, $key, $state);
+    } else {
+        delete_post_meta($id, $key);
+    }
+    return true;
+}
+
+/**
+ * Reminders that will not go out on their own: the retry limit was reached, or
+ * a handoff to the mailer never reported back. Returns one row per RSVP,
+ * occurrence and lead.
+ */
+function wpbono_rsvp_reminders_stuck_attempts(): array {
+    $stuck = array();
+    $ids = wpbono_rsvp_reminders_rsvp_ids(array(
+        array('key' => WPBONO_RSVP_REMINDERS_ATTEMPTS, 'compare' => 'EXISTS'),
+    ));
+    foreach ($ids as $rsvp_id) {
+        $state = get_post_meta($rsvp_id, WPBONO_RSVP_REMINDERS_ATTEMPTS, true);
+        foreach (is_array($state) ? $state : array() as $ri => $leads) {
+            foreach (is_array($leads) ? $leads : array() as $lead => $entry) {
+                $interrupted = PHP_INT_MAX === ($entry['next'] ?? 0);
+                if ($interrupted || (int) ($entry['count'] ?? 0) >= WPBONO_RSVP_REMINDERS_MAX_ATTEMPTS) {
+                    $stuck[] = array(
+                        'rsvp'  => (int) $rsvp_id,
+                        'event' => (int) get_post_meta($rsvp_id, 'e_id', true),
+                        'ri'    => (int) $ri,
+                        'lead'  => (int) $lead,
+                        'state' => $interrupted ? 'interrupted' : 'exhausted',
+                    );
+                }
+            }
+        }
+    }
+    return $stuck;
+}
+
+/**
+ * Make stuck reminders eligible again. Holds the sweep lease so a running
+ * sweep's own in-flight reservation is never mistaken for a stuck one.
+ * Returns the number cleared, or null when a sweep is running.
+ */
+function wpbono_rsvp_reminders_reset_stuck_attempts(): ?int {
+    $owner = wpbono_rsvp_reminders_acquire_lock();
+    if (null === $owner) {
+        return null;
+    }
+    try {
+        $stuck = wpbono_rsvp_reminders_stuck_attempts();
+        foreach ($stuck as $row) {
+            $state = get_post_meta($row['rsvp'], WPBONO_RSVP_REMINDERS_ATTEMPTS, true);
+            unset($state[$row['ri']][$row['lead']]);
+            if (empty($state[$row['ri']])) {
+                unset($state[$row['ri']]);
+            }
+            if ($state) {
+                update_post_meta($row['rsvp'], WPBONO_RSVP_REMINDERS_ATTEMPTS, $state);
+            } else {
+                delete_post_meta($row['rsvp'], WPBONO_RSVP_REMINDERS_ATTEMPTS);
+            }
+        }
+        return count($stuck);
+    } finally {
+        wpbono_rsvp_reminders_release_lock($owner);
     }
 }
 
@@ -357,8 +522,8 @@ function wpbono_rsvp_reminders_ri_clause($ri) {
     );
 }
 
-function wpbono_rsvp_reminders_rsvp_ids($meta_query): array {
-    $ids = get_posts(array(
+function wpbono_rsvp_reminders_rsvp_ids($meta_query): Generator {
+    return wpbono_rsvp_reminders_scan_ids(array(
         'post_type'      => 'evo-rsvp',
         'post_status'    => 'any',
         'posts_per_page' => WPBONO_RSVP_REMINDERS_RSVP_LIMIT,
@@ -366,11 +531,6 @@ function wpbono_rsvp_reminders_rsvp_ids($meta_query): array {
         'no_found_rows'  => true,
         'meta_query'     => $meta_query,
     ));
-
-    // The sweep reads the sent marker off every one of these.
-    wpbono_rsvp_reminders_prime_meta($ids);
-
-    return $ids;
 }
 
 /**
@@ -411,7 +571,7 @@ add_filter('delete_post_metadata', 'wpbono_rsvp_reminders_before_schedule_change
  * Reset only markers whose repeat index changed start or disappeared.
  * End-time-only edits and appended occurrences preserve existing reminders.
  * Process every attendee in stable batches, including opted-out RSVPs, so no
- * stale marker survives solely because the regular sweep has a 500-row cap.
+ * stale marker survives solely because the first batch holds only 500 rows.
  */
 function wpbono_rsvp_reminders_reset_on_reschedule($meta_id, $post_id, $meta_key, $meta_value) {
     if (!in_array($meta_key, array('evcal_srow', 'repeat_intervals', 'evcal_repeat'), true)
@@ -446,6 +606,15 @@ function wpbono_rsvp_reminders_reset_on_reschedule($meta_id, $post_id, $meta_key
         ));
         wpbono_rsvp_reminders_prime_meta($ids);
         foreach ($ids as $rsvp_id) {
+            $attempts = get_post_meta($rsvp_id, WPBONO_RSVP_REMINDERS_ATTEMPTS, true);
+            if (is_array($attempts)) {
+                $remaining = array_diff_key($attempts, array_fill_keys($changed, true));
+                if (!$remaining) {
+                    delete_post_meta($rsvp_id, WPBONO_RSVP_REMINDERS_ATTEMPTS);
+                } elseif ($remaining !== $attempts) {
+                    update_post_meta($rsvp_id, WPBONO_RSVP_REMINDERS_ATTEMPTS, $remaining);
+                }
+            }
             $sent = wpbono_rsvp_reminders_sent_map($rsvp_id);
             $updated = array_diff_key($sent, array_fill_keys($changed, true));
             if ($updated !== $sent) {

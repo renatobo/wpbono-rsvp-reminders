@@ -67,17 +67,21 @@ silently re-consent people who declined.
 - Each tick asks **"what is due now that hasn't gone yet"**, never "what falls
   in this hour". A window-based check would silently drop reminders whenever
   cron ran late. A late or repeated tick is therefore harmless.
-- That holds for *sequential* ticks only. Two sweeps running **at once** would
-  both read the same empty marker and both send, so the sweep takes a 15 minute
-  transient lock (`wpbono_rsvp_reminders_running`). It expires on its own: a
-  fatal mid-sweep costs one hour, not every reminder from then on.
+- Use the unique database option name `wpbono_rsvp_reminders_running` to
+  claim the 15-minute sweep lease. Release only the matching owner. Stop
+  starting new sends with less than a minute of lease time left.
 - The schedule **self-heals** on `admin_init`: a database restore or another
   plugin's over-broad `wp_clear_scheduled_hook` can drop the entry without the
   plugin being deactivated, and reminders would stop with no symptom.
 - The sent marker (`_wpbono_reminder_sent` on the RSVP post) is
-  `array( repeat index => array( lead times in days ) )`. It is written
-  **before** the send is attempted. A mailer failure costs one reminder rather
-  than looping the same person every hour for days. Trade accepted deliberately.
+  `array( repeat index => array( lead times in days ) )`. Write it only on successful mail submission.
+  Reserve each occurrence and lead in `_wpbono_reminder_attempts` first.
+  Explicit failure allows up to two retries at least an hour apart. Never
+  replay an interrupted handoff automatically. Reset both maps on reschedule.
+  `wpbono_rsvp_reminders_send()` never throws: an error while composing returns
+  false (retryable), an error inside `wp_mail()` returns null (reserved). The
+  settings screen lists exhausted and interrupted entries and releases them
+  under the sweep lease, so a running sweep's own reservation is never cleared.
   Before occurrence support the marker was a flat array of lead times; that
   format is still read, as occurrence 0, so an upgrade does not re-mail everyone
   already reminded. Do not drop that fallback.
@@ -85,15 +89,12 @@ silently re-consent people who declined.
 - Schedule metadata writes capture the prior effective occurrence starts through WordPress pre-metadata filters. Post-write hooks clear only indices that moved or disappeared, in stable batches across all attendees. Appending dates and changing end times preserve unchanged indices. Direct SQL edits bypass these hooks.
 - A **first run close to an event** sends only the shortest lead that is already
   past, not every one of them an hour apart.
-- A tick sends at most **25 reminders** (`wpbono_rsvp_reminders_max_per_tick`).
-  Sending is inline, one SMTP handshake each, so a popular event would otherwise
-  outlast `max_execution_time` — and because the marker is written *before* the
-  send, everyone past the cutoff would be marked reminded and never mailed. The
-  remainder is still due an hour later, which is exactly what the due-check
-  model is for. Do not remove this cap without moving sending off the tick.
-- Both sweep queries are bounded (200 events, 500 attendees) and **log when they
-  hit the cap**, because a silent truncation here reads as "some people just
-  didn't get one".
+- Limit each tick to 25 attempts by default (`wpbono_rsvp_reminders_max_per_tick`).
+  Scan 200 events or 500 attendees per page in ascending ID order. Keep
+  unprocessed records eligible for the next sweep.
+- Run `php tests/scheduler.php`. On a disposable transactional WordPress site
+  with the plugin active, `wp eval-file tests/wordpress.php` checks lock
+  ownership and attachment cleanup with mail intercepted.
 
 ## Query shape
 
@@ -125,8 +126,15 @@ per occurrence in PHP, and eligible attendees are matched on `repeat_interval`
 the flag alone is not enough, a single-entry interval map is a one-off event
 that once had repeats.
 
-Raw unix values are used throughout, matching `evcal_srow` and what EventON
-stores, rather than the timezone-adjusted `get_repeats_adjusted()` variants.
+`evcal_srow` and `repeat_intervals` are **not** real unix times. EventON stores
+the event's wall-clock time written as if it were UTC and converts it with the
+event timezone (`EVO_Event::__get_tz_based_unix()`). Never compare a stored
+value to `time()`: pass it through `wpbono_rsvp_reminders_real_start()` first,
+which resolves the timezone the way `EVO_Event::get_timezone_key()` does
+(`_evo_tz`, then the EventON site timezone when `evo_tzo_all` is on, then UTC).
+The candidate query stays on the stored value and selects a day wide. The
+reschedule reset compares stored values to each other, which needs no
+conversion; a timezone-only change does not reset markers.
 
 ## Lead times
 
@@ -227,7 +235,7 @@ and credentials out of this file.
 
 ## Scheduling tests
 
-Run `php tests/scheduler.php`. CI runs it on PHP 8.2, 8.3 and 8.5. The harness uses real scheduler functions with storage/hooks and transport doubles; it is not an EventON runtime integration test.
+Run `php tests/scheduler.php`. CI runs it on PHP 8.4 and 8.5. The harness uses real scheduler functions with storage/hooks and transport doubles; it is not an EventON runtime integration test.
 
 ## GitHub releases after PR merge
 

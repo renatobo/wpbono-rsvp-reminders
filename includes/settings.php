@@ -468,6 +468,8 @@ function wpbono_rsvp_reminders_settings_page() {
             <?php submit_button(); ?>
         </form>
 
+        <?php wpbono_rsvp_reminders_stuck_card(); ?>
+
         <section class="wpbono-rsvp-reminders-card" aria-labelledby="wpbono-rsvp-reminders-activity">
         <h2 id="wpbono-rsvp-reminders-activity"><?php esc_html_e('Recent activity', 'wpbono-rsvp-reminders'); ?></h2>
         <?php
@@ -510,6 +512,60 @@ function wpbono_rsvp_reminders_settings_page() {
     <?php
 }
 
+/**
+ * Reminders the sweep has given up on, with the one way to release them.
+ * Printed only when there is something to show.
+ */
+function wpbono_rsvp_reminders_stuck_card() {
+    $notice = get_transient('wpbono_rsvp_reminders_stuck_notice');
+    if (false !== $notice) {
+        delete_transient('wpbono_rsvp_reminders_stuck_notice');
+    }
+    $stuck = wpbono_rsvp_reminders_has_eventon() ? wpbono_rsvp_reminders_stuck_attempts() : array();
+    if (empty($stuck) && false === $notice) {
+        return;
+    }
+    ?>
+    <section class="wpbono-rsvp-reminders-card" aria-labelledby="wpbono-rsvp-reminders-stuck">
+    <h2 id="wpbono-rsvp-reminders-stuck"><?php esc_html_e('Reminders that stopped', 'wpbono-rsvp-reminders'); ?></h2>
+    <?php
+    if (false !== $notice) {
+        echo '<p><strong>' . esc_html($notice) . '</strong></p>';
+    }
+    if (!empty($stuck)) {
+        echo '<p>' . esc_html__('These reminders will not be sent unless you release them. "Failed three times" means the mailer refused the message each time. "Interrupted" means sending was cut off and the attendee may or may not have received it, so releasing it can send a second copy.', 'wpbono-rsvp-reminders') . '</p>';
+        echo '<table class="widefat striped"><thead><tr>';
+        echo '<th>' . esc_html__('Event', 'wpbono-rsvp-reminders') . '</th>';
+        echo '<th>' . esc_html__('RSVP', 'wpbono-rsvp-reminders') . '</th>';
+        echo '<th>' . esc_html__('Lead', 'wpbono-rsvp-reminders') . '</th>';
+        echo '<th>' . esc_html__('Why', 'wpbono-rsvp-reminders') . '</th>';
+        echo '</tr></thead><tbody>';
+        foreach (array_slice($stuck, 0, 50) as $row) {
+            echo '<tr>';
+            echo '<td>' . esc_html(get_the_title($row['event'])) . '</td>';
+            echo '<td>#' . esc_html($row['rsvp']) . '</td>';
+            echo '<td>' . esc_html($row['lead']) . 'd</td>';
+            echo '<td>' . esc_html('interrupted' === $row['state']
+                ? __('Interrupted', 'wpbono-rsvp-reminders')
+                : __('Failed three times', 'wpbono-rsvp-reminders')) . '</td>';
+            echo '</tr>';
+        }
+        echo '</tbody></table>';
+        if (count($stuck) > 50) {
+            /* translators: %d: number of stopped reminders. */
+            echo '<p>' . esc_html(sprintf(__('Showing 50 of %d.', 'wpbono-rsvp-reminders'), count($stuck))) . '</p>';
+        }
+        ?>
+        <form method="post">
+            <?php wp_nonce_field('wpbono_rsvp_reminders_release_stuck', 'wpbono_release_stuck_nonce'); ?>
+            <input type="hidden" name="wpbono_rsvp_reminders_action" value="release_stuck" />
+            <?php submit_button(__('Release all for the next sweep', 'wpbono-rsvp-reminders'), 'secondary', 'wpbono_release_stuck_submit', false); ?>
+        </form>
+        <?php
+    }
+    echo '</section>';
+}
+
 function wpbono_rsvp_reminders_handle_actions() {
     if (!isset($_POST['wpbono_rsvp_reminders_action']) || !current_user_can('manage_options')) {
         return;
@@ -517,6 +573,18 @@ function wpbono_rsvp_reminders_handle_actions() {
     if ($_POST['wpbono_rsvp_reminders_action'] === 'clear_log') {
         check_admin_referer('wpbono_rsvp_reminders_clear_log', 'wpbono_clear_log_nonce');
         delete_option('wpbono_rsvp_reminders_log');
+    }
+    if ($_POST['wpbono_rsvp_reminders_action'] === 'release_stuck') {
+        check_admin_referer('wpbono_rsvp_reminders_release_stuck', 'wpbono_release_stuck_nonce');
+        $released = wpbono_rsvp_reminders_has_eventon() ? wpbono_rsvp_reminders_reset_stuck_attempts() : 0;
+        set_transient(
+            'wpbono_rsvp_reminders_stuck_notice',
+            null === $released
+                ? __('A sweep is running. Try again in a few minutes.', 'wpbono-rsvp-reminders')
+                /* translators: %d: number of reminders released. */
+                : sprintf(_n('%d reminder released. It is sent on the next sweep if it is still due.', '%d reminders released. They are sent on the next sweep if they are still due.', $released, 'wpbono-rsvp-reminders'), $released),
+            MINUTE_IN_SECONDS
+        );
     }
 }
 add_action('admin_init', 'wpbono_rsvp_reminders_handle_actions');

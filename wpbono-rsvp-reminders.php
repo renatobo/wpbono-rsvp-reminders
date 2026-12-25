@@ -3,14 +3,14 @@
  * Plugin Name: WPBono RSVP Reminders
  * Plugin URI: https://drocdesmo.com
  * Description: Scheduled reminder emails for EventON RSVP attendees, with a site-wide default lead time and a per-event override.
- * Version: 1.0.4
+ * Version: 1.1.0
  * Author: Renato Bonomini
  * Author URI: https://github.com/renatobo
  * License: GPL-3.0-or-later
  * License URI: https://www.gnu.org/licenses/gpl-3.0.html
  * Text Domain: wpbono-rsvp-reminders
- * Requires at least: 7.0
- * Requires PHP: 8.2
+ * Requires at least: 7.2
+ * Requires PHP: 8.4
  * Requires Plugins: eventon-rsvp
  * GitHub Plugin URI: https://github.com/renatobo/wpbono-rsvp-reminders
  * Primary Branch:    main
@@ -25,7 +25,7 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-define('WPBONO_RSVP_REMINDERS_VERSION', '1.0.4');
+define('WPBONO_RSVP_REMINDERS_VERSION', '1.1.0');
 define('WPBONO_RSVP_REMINDERS_DIR', plugin_dir_path(__FILE__));
 define('WPBONO_RSVP_REMINDERS_URL', plugin_dir_url(__FILE__));
 define('WPBONO_RSVP_REMINDERS_PAGE', 'wpbono-rsvp-reminders');
@@ -69,8 +69,7 @@ function wpbono_rsvp_reminders_deactivate() {
     }
     wp_clear_scheduled_hook(WPBONO_RSVP_REMINDERS_CRON);
 
-    // A sweep interrupted by the deactivation would otherwise hold its lock for
-    // the full expiry, blocking the first tick after it is switched back on.
+    // Clean up legacy transients. An active lease belongs to its running sweep.
     delete_transient('wpbono_rsvp_reminders_running');
 }
 register_deactivation_hook(__FILE__, 'wpbono_rsvp_reminders_deactivate');
