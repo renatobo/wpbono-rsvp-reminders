@@ -15,6 +15,8 @@ if (!defined('WP_UNINSTALL_PLUGIN')) {
 delete_option('wpbono_rsvp_reminders_settings');
 delete_option('wpbono_rsvp_reminders_log');
 delete_transient('wpbono_rsvp_reminders_running');
+delete_transient('wpbono_rsvp_reminders_stuck_notice');
+delete_option('wpbono_rsvp_reminders_running');
 
 // Reminder state lives on RSVP and event posts: _wpbono_reminder_sent,
 // _wpbono_reminder_last_start, _wpbono_reminder_lead_days,
@@ -22,6 +24,7 @@ delete_transient('wpbono_rsvp_reminders_running');
 // invalidation that a direct DELETE would skip.
 foreach (array(
     '_wpbono_reminder_sent',
+    '_wpbono_reminder_attempts',
     '_wpbono_reminder_last_start',
     '_wpbono_reminder_lead_days',
     '_wpbono_reminder_disabled',

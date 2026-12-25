@@ -19,4 +19,6 @@ with zipfile.ZipFile(package) as archive:
         assert path.name not in {"composer.json", "composer.lock", "build.sh", "CLAUDE.md", "AGENTS.md", "LOCAL-DEV.md"}, name
     assert f"{slug}/{slug}.php" in names
     assert f"{slug}/uninstall.php" in names
+    readme = archive.read(f"{slug}/readme.txt").decode()
+    assert re.search(rf"^Stable tag: {re.escape(version)}$", readme, re.M), "Stable tag does not match the plugin version"
 print(f"Validated {package}")
